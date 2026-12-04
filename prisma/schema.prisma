@@ -1,0 +1,293 @@
+// OrderBox: F-commerce order management
+// সব টাকার অংক পূর্ণসংখ্যা টাকায় (Int) রাখা হয়েছে, পয়সা নেই।
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────── Auth & tenancy ───────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships   Membership[]
+  ordersCreated Order[]      @relation("OrderCreatedBy")
+  orderEvents   OrderEvent[]
+}
+
+/// একটা পেজ/দোকান। একজন ইউজার একাধিক শপে থাকতে পারে (পরে স্টাফ ফিচারের জন্য)।
+model Shop {
+  id        String   @id @default(cuid())
+  name      String
+  phone     String?
+  address   String?
+  /// প্রতিটা শপের নিজস্ব অর্ডার নম্বর সিকোয়েন্স (#1001, #1002 ...)
+  orderSeq  Int      @default(1000)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members         Membership[]
+  customers       Customer[]
+  products        Product[]
+  orders          Order[]
+  courierAccounts CourierAccount[]
+  shipments       Shipment[]
+  payouts         CodPayout[]
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+model Membership {
+  id        String   @id @default(cuid())
+  userId    String
+  shopId    String
+  role      Role     @default(STAFF)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, shopId])
+  @@index([shopId])
+}
+
+// ─────────────────────────── Customers & products ───────────────────────────
+
+model Customer {
+  id        String   @id @default(cuid())
+  shopId    String
+  name      String
+  /// নরমালাইজড ফরম্যাট: 01XXXXXXXXX
+  phone     String
+  address   String?
+  note      String?
+  /// ম্যানুয়ালি ব্লক করা কাস্টমার (ফেক অর্ডারকারী)
+  isBlocked Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop   Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  orders Order[]
+
+  @@unique([shopId, phone])
+  @@index([shopId, createdAt])
+}
+
+model Product {
+  id        String   @id @default(cuid())
+  shopId    String
+  name      String
+  sku       String?
+  price     Int
+  /// null = স্টক ট্র্যাক করা হচ্ছে না (পরে স্টক ফিচারের জন্য)
+  stock     Int?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop       Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  orderItems OrderItem[]
+
+  @@unique([shopId, sku])
+  @@index([shopId, isActive])
+}
+
+// ─────────────────────────── Orders ───────────────────────────
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  SHIPPED
+  DELIVERED
+  RETURNED
+  CANCELLED
+}
+
+enum OrderSource {
+  FACEBOOK
+  WHATSAPP
+  INSTAGRAM
+  WEBSITE
+  PHONE
+  OTHER
+}
+
+model Order {
+  id             String      @id @default(cuid())
+  shopId         String
+  /// শপভিত্তিক মানুষের পড়ার মতো নম্বর
+  orderNumber    Int
+  customerId     String
+  // অর্ডারের সময়ের কাস্টমার তথ্যের স্ন্যাপশট (কাস্টমার পরে ঠিকানা বদলালেও এটা ঠিক থাকে)
+  customerName   String
+  phone          String
+  address        String
+  status         OrderStatus @default(PENDING)
+  source         OrderSource @default(FACEBOOK)
+  subtotal       Int
+  deliveryCharge Int         @default(0)
+  discount       Int         @default(0)
+  /// কাস্টমারের কাছ থেকে কুরিয়ার যত টাকা তুলবে
+  codAmount      Int
+  /// অগ্রিম পেমেন্ট (বিকাশ/নগদ)
+  advancePaid    Int         @default(0)
+  note           String?
+  createdById    String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  confirmedAt    DateTime?
+  shippedAt      DateTime?
+  deliveredAt    DateTime?
+  returnedAt     DateTime?
+  cancelledAt    DateTime?
+
+  shop      Shop         @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  customer  Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  createdBy User?        @relation("OrderCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  items     OrderItem[]
+  shipment  Shipment?
+  events    OrderEvent[]
+
+  @@unique([shopId, orderNumber])
+  @@index([shopId, status])
+  @@index([shopId, createdAt])
+  @@index([shopId, phone])
+  @@index([customerId])
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  orderId   String
+  productId String?
+  /// প্রোডাক্টের নাম/দামের স্ন্যাপশট
+  name      String
+  unitPrice Int
+  quantity  Int
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+/// অর্ডারের টাইমলাইন: স্ট্যাটাস বদল, কুরিয়ার আপডেট, নোট
+model OrderEvent {
+  id         String       @id @default(cuid())
+  orderId    String
+  type       String // STATUS_CHANGE | COURIER_BOOKED | COURIER_UPDATE | NOTE | CREATED
+  fromStatus OrderStatus?
+  toStatus   OrderStatus?
+  message    String?
+  userId     String?
+  createdAt  DateTime     @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user  User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([orderId, createdAt])
+}
+
+// ─────────────────────────── Courier ───────────────────────────
+
+enum CourierProvider {
+  STEADFAST
+  PATHAO
+}
+
+/// কুরিয়ার API ক্রেডেনশিয়াল। গোপন ফিল্ডগুলো AES-256-GCM দিয়ে এনক্রিপ্ট করা থাকে।
+model CourierAccount {
+  id             String          @id @default(cuid())
+  shopId         String
+  provider       CourierProvider
+  isActive       Boolean         @default(true)
+  isSandbox      Boolean         @default(false)
+  /// এনক্রিপ্টেড JSON: Steadfast { apiKey, secretKey } / Pathao { clientId, clientSecret, username, password, storeId }
+  credentials    String
+  /// Pathao OAuth টোকেন ক্যাশ (এনক্রিপ্টেড)
+  accessToken    String?
+  tokenExpiresAt DateTime?
+  /// ওয়েবহুক যাচাইয়ের জন্য শপভিত্তিক সিক্রেট
+  webhookSecret  String          @default(cuid())
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@unique([shopId, provider])
+}
+
+enum ShipmentStatus {
+  BOOKED
+  IN_TRANSIT
+  DELIVERED
+  PARTIAL_DELIVERED
+  RETURNED
+  CANCELLED
+  HOLD
+  UNKNOWN
+}
+
+/// কুরিয়ারে বুক করা পার্সেল। একটা অর্ডারের একটাই অ্যাক্টিভ শিপমেন্ট।
+model Shipment {
+  id              String          @id @default(cuid())
+  shopId          String
+  orderId         String          @unique
+  provider        CourierProvider
+  consignmentId   String
+  trackingCode    String?
+  status          ShipmentStatus  @default(BOOKED)
+  /// কুরিয়ারের দেওয়া কাঁচা স্ট্যাটাস (যেমন "delivered_approval_pending")
+  courierStatus   String?
+  /// কুরিয়ারকে কত টাকা তুলতে বলা হয়েছে
+  codAmount       Int
+  /// আসলে কত টাকা তোলা হয়েছে (ডেলিভারির পর)
+  collectedAmount Int             @default(0)
+  /// কুরিয়ার চার্জ (ডেলিভারি ফি + COD চার্জ)
+  courierFee      Int             @default(0)
+  /// কুরিয়ার মার্চেন্টকে টাকা দিয়েছে কিনা
+  payoutId        String?
+  bookedAt        DateTime        @default(now())
+  lastSyncedAt    DateTime?
+  rawResponse     Json?
+
+  shop   Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  order  Order      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  payout CodPayout? @relation(fields: [payoutId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, consignmentId])
+  @@index([shopId, status])
+  @@index([shopId, payoutId])
+}
+
+/// কুরিয়ার থেকে পাওয়া COD পেমেন্ট (একাধিক পার্সেল একসাথে)
+model CodPayout {
+  id        String          @id @default(cuid())
+  shopId    String
+  provider  CourierProvider
+  /// মোট পাওয়া টাকা (collected - fee)
+  amount    Int
+  reference String?
+  note      String?
+  paidAt    DateTime        @default(now())
+  createdAt DateTime        @default(now())
+
+  shop      Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shipments Shipment[]
+
+  @@index([shopId, paidAt])
+}
